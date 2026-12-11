@@ -1,0 +1,9 @@
+{
+  "nome_app": "BM Assistenza",
+  "application_id": "it.bmsistemi.assistenza",
+  "server": "",
+  "chiave": "",
+  "colore_sfondo_icona": "#ffffff",
+  "avvio_automatico": true,
+  "solo_in_entrata": false
+}

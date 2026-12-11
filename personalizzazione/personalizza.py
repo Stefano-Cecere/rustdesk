@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""
+Applica la personalizzazione "cassa" al sorgente di RustDesk (fork).
+
+Viene eseguito dal workflow GitHub `apk-cassa.yml` subito dopo il checkout, perché
+server e chiave stanno nel submodule `libs/hbb_common`, che un fork non può
+modificare in modo permanente. Usa solo la libreria standard di Python.
+
+Cosa cambia:
+  - server ID/relay e chiave pubblica (costanti in hbb_common/config.rs)
+  - nome dell'app, applicationId Android, icone e logo
+  - (opzionale) nome interno: testi nell'app e nome del file di configurazione
+  - impostazioni bloccate: solo password permanente, niente "accetta con clic"
+  - avvio automatico all'accensione attivo di default
+  - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
+    anche prima di avviare il servizio
+  - (opzionale) password permanente preimpostata (solo hash) e modalità solo-in-entrata
+
+Ogni sostituzione viene verificata: se il sorgente di RustDesk è cambiato e un punto
+non si trova più, lo script si ferma con errore invece di produrre un'APK sbagliata.
+
+Uso:
+    python3 personalizzazione/personalizza.py --radice . --cartella personalizzazione
+    python3 personalizza.py --radice /percorso/fork --cartella ... --prova   (non scrive nulla)
+"""
+import argparse
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+MARCATORE = "applica_impostazioni_cassa"
+
+
+class Errore(Exception):
+    pass
+
+
+class Sorgente:
+    """Tiene in memoria i file modificati; li scrive solo alla fine se tutto è andato bene."""
+
+    def __init__(self, radice: Path):
+        self.radice = radice
+        self.file: dict[Path, str] = {}
+        self.originali: dict[Path, str] = {}
+        self.log: list[str] = []
+
+    def leggi(self, rel: str) -> str:
+        p = self.radice / rel
+        if p not in self.file:
+            if not p.is_file():
+                raise Errore(f"file non trovato: {rel}")
+            testo = p.read_text(encoding="utf-8")
+            self.file[p] = testo
+            self.originali[p] = testo
+        return self.file[p]
+
+    def sostituisci(self, rel: str, vecchio: str, nuovo: str, volte: int | None = 1, descr: str = ""):
+        """volte=1: deve comparire esattamente una volta; volte=None: almeno una."""
+        testo = self.leggi(rel)
+        n = testo.count(vecchio)
+        if (volte is None and n == 0) or (volte is not None and n != volte):
+            atteso = "almeno 1" if volte is None else str(volte)
+            raise Errore(f"{rel}: trovato {n} volte (atteso {atteso}) il testo:\n    {vecchio!r}")
+        self.file[self.radice / rel] = testo.replace(vecchio, nuovo)
+        self.log.append(f"ok  {rel}: {descr or vecchio[:60]!r} ({n}x)")
+
+    def sostituisci_re(self, rel: str, modello: str, nuovo: str, descr: str):
+        testo = self.leggi(rel)
+        nuovo_testo, n = re.subn(modello, lambda m: m.expand(nuovo), testo, flags=re.M)
+        if n != 1:
+            raise Errore(f"{rel}: il modello {modello!r} trovato {n} volte (atteso 1)")
+        self.file[self.radice / rel] = nuovo_testo
+        self.log.append(f"ok  {rel}: {descr}")
+
+    def aggiungi_in_fondo(self, rel: str, testo_agg: str, descr: str):
+        testo = self.leggi(rel)
+        self.file[self.radice / rel] = testo.rstrip("\n") + "\n" + testo_agg
+        self.log.append(f"ok  {rel}: {descr}")
+
+    def scrivi(self):
+        for p, testo in self.file.items():
+            if testo != self.originali[p]:
+                p.write_text(testo, encoding="utf-8")
+
+
+def stringa_rust(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def xml_esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "\\'")
+
+
+def carica_config(cartella: Path) -> dict:
+    cfg = json.loads((cartella / "config.json").read_text(encoding="utf-8"))
+    for k in ("nome_app", "application_id"):
+        if not str(cfg.get(k, "")).strip():
+            raise Errore(f"config.json: manca '{k}'")
+    if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+", cfg["application_id"]):
+        raise Errore("config.json: application_id non valido (es. it.tuaazienda.assistenza)")
+    # server e chiave: entrambi o nessuno (nessuno = server pubblici RustDesk, solo per prove)
+    cfg["server"] = str(cfg.get("server", "")).strip()
+    cfg["chiave"] = str(cfg.get("chiave", "")).strip()
+    if bool(cfg["server"]) != bool(cfg["chiave"]):
+        raise Errore("config.json: 'server' e 'chiave' vanno compilati insieme (o lasciati vuoti entrambi)")
+    if cfg["chiave"] and not re.fullmatch(r"[A-Za-z0-9+/=]{40,60}", cfg["chiave"]):
+        raise Errore("config.json: 'chiave' non sembra una chiave RustDesk (contenuto di id_ed25519.pub)")
+    if cfg["server"] and not re.fullmatch(r"[A-Za-z0-9.\-:]+", cfg["server"]):
+        raise Errore("config.json: 'server' non valido")
+    if re.search(r'["\\<>&$]', cfg["nome_app"]):
+        raise Errore('config.json: nome_app non può contenere " \\ < > & $')
+    if cfg.get("nome_interno") and not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,29}", cfg["nome_interno"]):
+        raise Errore("config.json: nome_interno solo lettere e numeri, senza spazi (es. AssistenzaCasse)")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", cfg.get("colore_sfondo_icona", "#ffffff")):
+        raise Errore("config.json: colore_sfondo_icona deve essere tipo #ffffff")
+    return cfg
+
+
+def codice_rust(cfg: dict) -> str:
+    righe_hard = []
+    if cfg.get("password_hash") and cfg.get("password_salt"):
+        righe_hard.append(f'        h.insert("password".to_owned(), {stringa_rust(cfg["password_hash"])}.to_owned());')
+        righe_hard.append(f'        h.insert("salt".to_owned(), {stringa_rust(cfg["password_salt"])}.to_owned());')
+    if cfg.get("solo_in_entrata"):
+        righe_hard.append('        h.insert("conn-type".to_owned(), "incoming".to_owned());')
+    blocco_hard = ""
+    if righe_hard:
+        blocco_hard = (
+            "    {\n"
+            "        let mut h = config::HARD_SETTINGS.write().unwrap();\n"
+            + "\n".join(righe_hard) + "\n"
+            "    }\n"
+        )
+    return f"""
+/// Personalizzazione casse (aggiunta da personalizzazione/personalizza.py).
+/// Chiamata sia all'avvio dell'interfaccia sia all'avvio del servizio al boot.
+pub fn {MARCATORE}() {{
+    {{
+        let mut s = config::OVERWRITE_SETTINGS.write().unwrap();
+        s.insert("verification-method".to_owned(), "use-permanent-password".to_owned());
+        s.insert("approve-mode".to_owned(), "password".to_owned());
+    }}
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .insert("show-scam-warning".to_owned(), "N".to_owned());
+{blocco_hard}}}
+"""
+
+
+DART_ID_CARD = """
+/// Personalizzazione casse: ID in grande, visibile anche a servizio fermo.
+class IdCassaCard extends StatefulWidget {
+  const IdCassaCard({Key? key}) : super(key: key);
+
+  @override
+  State<IdCassaCard> createState() => _IdCassaCardState();
+}
+
+class _IdCassaCardState extends State<IdCassaCard> {
+  String _id = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _leggiId();
+  }
+
+  Future<void> _leggiId() async {
+    final id = await bind.mainGetMyId();
+    if (!mounted) return;
+    if (id.isEmpty) {
+      Future.delayed(const Duration(seconds: 1), _leggiId);
+      return;
+    }
+    setState(() => _id = id);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PaddingCard(
+      title: translate('ID'),
+      titleIcon: const Icon(Icons.perm_identity, color: Colors.grey),
+      child: SelectableText(
+        _id.isEmpty ? '...' : _id,
+        style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold),
+      ),
+    );
+  }
+}
+"""
+
+
+def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
+    cfg = carica_config(cartella)
+    src = Sorgente(radice)
+    nome = cfg["nome_app"]
+
+    if MARCATORE in src.leggi("src/common.rs"):
+        raise Errore("personalizzazione già applicata a questo sorgente")
+
+    # 1. server, chiave, nome (submodule hbb_common)
+    conf = "libs/hbb_common/src/config.rs"
+    if cfg["server"]:
+        src.sostituisci_re(conf, r'^pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];',
+                           f'pub const RENDEZVOUS_SERVERS: &[&str] = &[{stringa_rust(cfg["server"])}];',
+                           "server ID/relay")
+        src.sostituisci_re(conf, r'^pub const RS_PUB_KEY: &str = "[^"]*";',
+                           f'pub const RS_PUB_KEY: &str = {stringa_rust(cfg["chiave"])};',
+                           "chiave pubblica")
+    else:
+        src.log.append("--  server e chiave non indicati: restano i server pubblici di RustDesk (solo per prove)")
+    if cfg.get("nome_interno"):
+        # ATTENZIONE: dà il nome anche al file di configurazione (ID, password).
+        # Se cambia tra un aggiornamento e l'altro, le casse perdono ID e password.
+        src.sostituisci_re(conf, r'(pub static ref APP_NAME: RwLock<String> = RwLock::new\()"RustDesk"(\.to_owned\(\)\);)',
+                           r"\g<1>" + stringa_rust(cfg["nome_interno"]) + r"\g<2>",
+                           "nome interno (testi nell'app e file di configurazione)")
+
+    # 2. impostazioni bloccate, chiamate in entrambi i punti di avvio
+    src.aggiungi_in_fondo("src/common.rs", codice_rust(cfg), "funzione impostazioni cassa")
+    ffi = "src/flutter_ffi.rs"
+    src.sostituisci(ffi,
+                    "    // core_main's load_custom_client does not work for flutter",
+                    f"    crate::common::{MARCATORE}();\n"
+                    "    // core_main's load_custom_client does not work for flutter",
+                    descr="impostazioni all'avvio interfaccia")
+    src.sostituisci(ffi,
+                    '        log::debug!("startServer from jvm");',
+                    '        log::debug!("startServer from jvm");\n'
+                    f"        crate::common::{MARCATORE}();",
+                    descr="impostazioni all'avvio servizio (boot)")
+
+    # 3. Android: applicationId, nome, avvio automatico
+    src.sostituisci("flutter/android/app/build.gradle",
+                    'applicationId "com.carriez.flutter_hbb"',
+                    f'applicationId "{cfg["application_id"]}"', descr="applicationId")
+    man = "flutter/android/app/src/main/AndroidManifest.xml"
+    # il manifest punta alla stringa, così apostrofi e accenti li gestisce strings.xml
+    src.sostituisci(man, 'android:label="RustDesk"', 'android:label="@string/app_name"', descr="nome app")
+    src.sostituisci(man, 'android:label="RustDesk Input"', 'android:label="@string/app_name"',
+                    descr="nome servizio accessibilità")
+    strings = "flutter/android/app/src/main/res/values/strings.xml"
+    src.sostituisci(strings, "RustDesk", xml_esc(nome), volte=None, descr="testi Android")
+    src.sostituisci_re("flutter/android/app/src/main/res/values/ic_launcher_background.xml",
+                       r'(<color name="ic_launcher_background">)#[0-9a-fA-F]{6}(</color>)',
+                       r"\g<1>" + cfg.get("colore_sfondo_icona", "#ffffff") + r"\g<2>", "colore sfondo icona")
+    kt = "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb"
+    if cfg.get("avvio_automatico", True):
+        src.sostituisci(f"{kt}/BootReceiver.kt", "getBoolean(KEY_START_ON_BOOT_OPT, false)",
+                        "getBoolean(KEY_START_ON_BOOT_OPT, true)", descr="avvio all'accensione (boot)")
+        src.sostituisci(f"{kt}/MainActivity.kt", "getBoolean(KEY_START_ON_BOOT_OPT, false)",
+                        "getBoolean(KEY_START_ON_BOOT_OPT, true)", descr="avvio all'accensione (interruttore)")
+    src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
+
+    # 4. Interfaccia: apre su "Condividi schermo" e mostra l'ID subito
+    src.sostituisci("flutter/lib/mobile/pages/home_page.dart",
+                    "    super.initState();\n    initPages();\n  }",
+                    "    super.initState();\n    initPages();\n"
+                    "    final paginaServer = _pages.indexWhere((p) => p is ServerPage);\n"
+                    "    if (paginaServer >= 0) _selectedIndex = paginaServer;\n  }",
+                    descr="pagina iniziale = Condividi schermo")
+    sp = "flutter/lib/mobile/pages/server_page.dart"
+    src.sostituisci(sp,
+                    "                        gFFI.serverModel.isStart\n"
+                    "                            ? ServerInfo()\n",
+                    "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n"
+                    "                        gFFI.serverModel.isStart\n"
+                    "                            ? ServerInfo()\n",
+                    descr="ID visibile a servizio fermo")
+    src.aggiungi_in_fondo(sp, DART_ID_CARD, "widget IdCassaCard")
+
+    # 5. icone e logo (già generate da prepara_fork.py)
+    icone = cartella / "icone"
+    da_copiare = []
+    res = radice / "flutter/android/app/src/main/res"
+    for d in sorted(icone.glob("mipmap-*")):
+        for f in sorted(d.glob("*.png")):
+            dest = res / d.name / f.name
+            if not dest.parent.is_dir():
+                raise Errore(f"cartella risorse inesistente: {dest.parent}")
+            da_copiare.append((f, dest))
+    if not da_copiare:
+        raise Errore(f"nessuna icona in {icone} (lancia prima prepara_fork.py)")
+    for nome_asset in ("icon.png", "logo.png"):
+        if (icone / nome_asset).is_file():
+            da_copiare.append((icone / nome_asset, radice / "flutter/assets" / nome_asset))
+    src.log.append(f"ok  icone/logo: {len(da_copiare)} file")
+
+    if not prova:
+        src.scrivi()
+        for a, b in da_copiare:
+            shutil.copyfile(a, b)
+    return src.log
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--radice", default=".", help="cartella del sorgente RustDesk (default: .)")
+    ap.add_argument("--cartella", default="personalizzazione", help="cartella con config.json e icone/")
+    ap.add_argument("--prova", action="store_true", help="verifica soltanto, non scrive nulla")
+    a = ap.parse_args()
+    radice = Path(a.radice).resolve()
+    cartella = Path(a.cartella)
+    if not cartella.is_absolute():
+        cartella = (radice / cartella) if (radice / cartella).is_dir() else cartella.resolve()
+    try:
+        log = personalizza(radice, cartella, a.prova)
+    except (Errore, json.JSONDecodeError, OSError) as e:
+        print(f"ERRORE: {e}", file=sys.stderr)
+        sys.exit(1)
+    print("\n".join(log))
+    print("Verifica completata (nessun file scritto)." if a.prova else "Personalizzazione applicata.")
+
+
+if __name__ == "__main__":
+    main()
