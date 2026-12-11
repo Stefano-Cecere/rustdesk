@@ -14,7 +14,9 @@ Cosa cambia:
   - avvio automatico all'accensione attivo di default
   - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
     anche prima di avviare il servizio
-  - (opzionale) password permanente preimpostata (solo hash) e modalità solo-in-entrata
+  - (opzionale) password fissa (dal secret GitHub CASSA_PASSWORD, salvata come hash),
+    blocco del cambio password e del cambio ID, avviso "Security Alert" nascosto,
+    modalità solo-in-entrata
 
 Ogni sostituzione viene verificata: se il sorgente di RustDesk è cambiato e un punto
 non si trova più, lo script si ferma con errore invece di produrre un'APK sbagliata.
@@ -24,7 +26,10 @@ Uso:
     python3 personalizza.py --radice /percorso/fork --cartella ... --prova   (non scrive nulla)
 """
 import argparse
+import base64
+import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -118,6 +123,33 @@ def carica_config(cartella: Path) -> dict:
     return cfg
 
 
+def hash_password(pw: str) -> tuple[str, str]:
+    """Stesso formato di RustDesk: "00" + base64(sha256(password + salt)).
+    Sale ricavato dalla password: tutte le build danno lo stesso risultato."""
+    salt = hashlib.sha256(("bm-cassa-salt:" + pw).encode()).hexdigest()[:16]
+    h1 = hashlib.sha256(pw.encode() + salt.encode()).digest()
+    return "00" + base64.b64encode(h1).decode(), salt
+
+
+def imposta_password(cfg: dict, prova: bool, log: list[str]):
+    """Password fissa: dal secret GitHub CASSA_PASSWORD (variabile d'ambiente)."""
+    pw = os.environ.get("CASSA_PASSWORD", "")
+    if pw:
+        if len(pw) < 8:
+            raise Errore("CASSA_PASSWORD troppo corta (minimo 8 caratteri, meglio 12+)")
+        cfg["password_hash"], cfg["password_salt"] = hash_password(pw)
+        log.append("ok  password fissa dal secret CASSA_PASSWORD")
+    elif cfg.get("password_hash"):
+        log.append("ok  password fissa da config.json (hash)")
+    elif cfg.get("password_fissa"):
+        if prova:
+            log.append("--  password fissa: verrà presa dal secret CASSA_PASSWORD durante la build")
+        else:
+            raise Errore("password_fissa è attivo ma manca il secret CASSA_PASSWORD su GitHub")
+    if cfg.get("password_bloccata") and not (cfg.get("password_hash") or cfg.get("password_fissa")):
+        raise Errore("password_bloccata senza password fissa: la cassa resterebbe senza password")
+
+
 def codice_rust(cfg: dict) -> str:
     righe_hard = []
     if cfg.get("password_hash") and cfg.get("password_salt"):
@@ -125,9 +157,21 @@ def codice_rust(cfg: dict) -> str:
         righe_hard.append(f'        h.insert("salt".to_owned(), {stringa_rust(cfg["password_salt"])}.to_owned());')
     if cfg.get("solo_in_entrata"):
         righe_hard.append('        h.insert("conn-type".to_owned(), "incoming".to_owned());')
+    righe_builtin = []
+    if cfg.get("password_bloccata"):
+        righe_builtin.append('        b.insert("disable-change-permanent-password".to_owned(), "Y".to_owned());')
+    if cfg.get("id_bloccato"):
+        righe_builtin.append('        b.insert("disable-change-id".to_owned(), "Y".to_owned());')
     blocco_hard = ""
+    if righe_builtin:
+        blocco_hard += (
+            "    {\n"
+            "        let mut b = config::BUILTIN_SETTINGS.write().unwrap();\n"
+            + "\n".join(righe_builtin) + "\n"
+            "    }\n"
+        )
     if righe_hard:
-        blocco_hard = (
+        blocco_hard += (
             "    {\n"
             "        let mut h = config::HARD_SETTINGS.write().unwrap();\n"
             + "\n".join(righe_hard) + "\n"
@@ -200,6 +244,7 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
 
     if MARCATORE in src.leggi("src/common.rs"):
         raise Errore("personalizzazione già applicata a questo sorgente")
+    imposta_password(cfg, prova, src.log)
 
     # 1. server, chiave, nome (submodule hbb_common)
     conf = "libs/hbb_common/src/config.rs"
@@ -271,6 +316,9 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                     "                            ? ServerInfo()\n",
                     descr="ID visibile a servizio fermo")
     src.aggiungi_in_fondo(sp, DART_ID_CARD, "widget IdCassaCard")
+    if cfg.get("nascondi_avviso_password"):
+        src.sostituisci(sp, "                        buildPresetPasswordWarningMobile(),\n", "",
+                        descr="avviso 'Security Alert' nascosto")
 
     # 5. icone e logo (già generate da prepara_fork.py)
     icone = cartella / "icone"

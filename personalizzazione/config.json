@@ -5,5 +5,9 @@
   "chiave": "",
   "colore_sfondo_icona": "#ffffff",
   "avvio_automatico": true,
-  "solo_in_entrata": false
+  "solo_in_entrata": false,
+  "password_fissa": true,
+  "password_bloccata": true,
+  "id_bloccato": true,
+  "nascondi_avviso_password": true
 }
