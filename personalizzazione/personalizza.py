@@ -14,6 +14,8 @@ Cosa cambia:
   - avvio automatico all'accensione attivo di default
   - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
     anche prima di avviare il servizio
+  - (opzionale) attivazione con codice: password casuale per cassa, registrazione e agente
+    verso il registro BM Assistenza (alternativa alla password fissa)
   - (opzionale) password fissa (dal secret GitHub CASSA_PASSWORD, salvata come hash),
     blocco del cambio password e del cambio ID, avviso "Security Alert" nascosto,
     modalità solo-in-entrata
@@ -120,6 +122,12 @@ def carica_config(cartella: Path) -> dict:
         raise Errore("config.json: nome_interno solo lettere e numeri, senza spazi (es. AssistenzaCasse)")
     if not re.fullmatch(r"#[0-9a-fA-F]{6}", cfg.get("colore_sfondo_icona", "#ffffff")):
         raise Errore("config.json: colore_sfondo_icona deve essere tipo #ffffff")
+    if cfg.get("attivazione"):
+        if cfg.get("password_fissa") or cfg.get("password_hash"):
+            raise Errore("config.json: 'attivazione' e 'password_fissa' sono alternativi (con l'attivazione "
+                         "la password la genera ogni cassa)")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?/?", str(cfg.get("registro", ""))):
+            raise Errore("config.json: con 'attivazione' serve 'registro', es. https://assistenza.bmsistemi.eu")
     return cfg
 
 
@@ -134,6 +142,10 @@ def hash_password(pw: str) -> tuple[str, str]:
 def imposta_password(cfg: dict, prova: bool, log: list[str]):
     """Password fissa: dal secret GitHub CASSA_PASSWORD (variabile d'ambiente)."""
     pw = os.environ.get("CASSA_PASSWORD", "")
+    if cfg.get("attivazione"):
+        if pw:
+            log.append("--  secret CASSA_PASSWORD ignorato: con l'attivazione ogni cassa genera la sua password")
+        return
     if pw:
         if len(pw) < 8:
             raise Errore("CASSA_PASSWORD troppo corta (minimo 8 caratteri, meglio 12+)")
@@ -177,6 +189,9 @@ def codice_rust(cfg: dict) -> str:
             + "\n".join(righe_hard) + "\n"
             "    }\n"
         )
+    avvio_bm = ""
+    if cfg.get("attivazione"):
+        avvio_bm = "    #[cfg(target_os = \"android\")]\n    bm_cassa::avvia();\n"
     return f"""
 /// Personalizzazione casse (aggiunta da personalizzazione/personalizza.py).
 /// Chiamata sia all'avvio dell'interfaccia sia all'avvio del servizio al boot.
@@ -190,9 +205,426 @@ pub fn {MARCATORE}() {{
         .write()
         .unwrap()
         .insert("show-scam-warning".to_owned(), "N".to_owned());
-{blocco_hard}}}
+{blocco_hard}{avvio_bm}}}
 """
 
+
+RUST_ATTIVAZIONE = r"""
+/// Attivazione con codice e agente per le casse Android (aggiunto da personalizzazione/personalizza.py).
+/// Gira in un thread del processo dell'app (interfaccia o servizio al boot):
+///  - la schermata "Attivazione" (Dart) scrive l'opzione bm-richiesta;
+///  - qui si genera la password, la si imposta e si registra la cassa sul registro BM Assistenza;
+///  - poi, ogni ~10 minuti, si comunica lo stato e si rigenera la password se la rubrica lo chiede.
+/// La password non viene mai mostrata; il token del dispositivo resta nella cartella privata dell'app.
+#[cfg(target_os = "android")]
+pub mod bm_cassa {
+    use hbb_common::{
+        config::{self, Config},
+        log,
+        rand::{self, Rng},
+        serde_json::{self, json, Value},
+    };
+    use std::{
+        path::PathBuf,
+        sync::{Mutex, Once},
+        time::{Duration, Instant},
+    };
+
+    const REGISTRO: &str = "@@REGISTRO@@";
+    const OPT_RICHIESTA: &str = "bm-richiesta";
+    const OPT_STATO: &str = "bm-stato";
+    const INTERVALLO_PREDEFINITO: u64 = 600;
+    const FILE_TOKEN: &str = "bm_token";
+    const FILE_SOSPESO: &str = "bm_in_sospeso";
+
+    static AVVIO: Once = Once::new();
+    // ANDROID_ID, modello, versione di Android: passati da Kotlin all'avvio dell'app
+    static DISPOSITIVO: Mutex<(String, String, String)> =
+        Mutex::new((String::new(), String::new(), String::new()));
+
+    pub fn avvia() {
+        AVVIO.call_once(|| {
+            std::thread::spawn(ciclo);
+        });
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_ffi_FFI_bmSetDispositivo(
+        mut env: jni::JNIEnv,
+        _class: jni::objects::JClass,
+        android_id: jni::objects::JString,
+        modello: jni::objects::JString,
+        versione: jni::objects::JString,
+    ) {
+        let mut leggi = |s: &jni::objects::JString| -> String {
+            match env.get_string(s) {
+                Ok(v) => String::from(v),
+                Err(_) => String::new(),
+            }
+        };
+        let valori = (leggi(&android_id), leggi(&modello), leggi(&versione));
+        *DISPOSITIVO.lock().unwrap() = valori;
+    }
+
+    fn ciclo() {
+        // al boot il servizio parte prima che sia impostata la cartella di configurazione
+        while config::APP_DIR.read().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        if Config::get_option(OPT_STATO).contains("\"in_corso\"") && Config::get_option(OPT_RICHIESTA).is_empty() {
+            Config::set_option(OPT_STATO.to_owned(), String::new());
+        }
+        let mut prossimo = Instant::now();
+        loop {
+            let richiesta = Config::get_option(OPT_RICHIESTA);
+            if !richiesta.is_empty() {
+                Config::set_option(OPT_RICHIESTA.to_owned(), String::new());
+                attiva(&richiesta);
+                prossimo = Instant::now();
+            }
+            if Instant::now() >= prossimo {
+                let attesa = giro_agente();
+                prossimo = Instant::now() + Duration::from_secs(attesa);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    fn percorso(nome: &str) -> PathBuf {
+        Config::path(nome)
+    }
+
+    fn leggi_file(nome: &str) -> String {
+        std::fs::read_to_string(percorso(nome)).unwrap_or_default().trim().to_owned()
+    }
+
+    fn scrivi_file(nome: &str, testo: &str) -> bool {
+        let p = percorso(nome);
+        if let Some(cartella) = p.parent() {
+            let _ = std::fs::create_dir_all(cartella);
+        }
+        std::fs::write(&p, testo).is_ok()
+    }
+
+    fn rimuovi_file(nome: &str) {
+        let _ = std::fs::remove_file(percorso(nome));
+    }
+
+    fn scrivi_stato(stato: &str, messaggio: &str, codice_cassa: &str) {
+        let valore = json!({"stato": stato, "messaggio": messaggio, "codice_cassa": codice_cassa});
+        Config::set_option(OPT_STATO.to_owned(), valore.to_string());
+    }
+
+    fn nuova_password() -> String {
+        const ALFABETO: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+        let mut rng = rand::rngs::OsRng;
+        (0..24).map(|_| ALFABETO[rng.gen_range(0..ALFABETO.len())] as char).collect()
+    }
+
+    /// Imposta la password anche se il cambio dal menu è bloccato.
+    fn imposta_password(pw: &str) -> bool {
+        let chiave = "disable-change-permanent-password";
+        let blocco = config::BUILTIN_SETTINGS.write().unwrap().remove(chiave);
+        let ok = Config::set_permanent_password(pw);
+        if let Some(v) = blocco {
+            config::BUILTIN_SETTINGS.write().unwrap().insert(chiave.to_owned(), v);
+        }
+        ok
+    }
+
+    fn dati_dispositivo() -> (String, String, String) {
+        let (mut id, mut modello, mut versione) = DISPOSITIVO.lock().unwrap().clone();
+        if id.is_empty() {
+            id = crate::encode64(hbb_common::get_uuid());
+        }
+        if modello.is_empty() {
+            modello = "Android".to_owned();
+        }
+        if versione.is_empty() {
+            versione = "Android".to_owned();
+        }
+        (format!("ANDROID-{}", id), modello, versione)
+    }
+
+    fn post(percorso_api: &str, corpo: &Value, token: &str) -> Result<(u16, Value), String> {
+        let url = format!("{}{}", REGISTRO.trim_end_matches('/'), percorso_api);
+        let client = if url.starts_with("https://") {
+            crate::hbbs_http::create_http_client_with_url_strict(&url).map_err(|e| e.to_string())?
+        } else {
+            crate::hbbs_http::create_http_client_with_url(&url)
+        };
+        let mut richiesta = client.post(&url).timeout(Duration::from_secs(30)).json(corpo);
+        if !token.is_empty() {
+            richiesta = richiesta.header("Authorization", format!("Bearer {}", token));
+        }
+        let risposta = richiesta.send().map_err(|e| e.to_string())?;
+        let stato = risposta.status().as_u16();
+        let dati: Value = risposta.json().unwrap_or(Value::Null);
+        Ok((stato, dati))
+    }
+
+    fn attiva(richiesta: &str) {
+        let r: Value = serde_json::from_str(richiesta).unwrap_or(Value::Null);
+        let testo = |k: &str| -> String {
+            r.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_owned()
+        };
+        let codice = testo("codice");
+        let codice_cassa = testo("codice_cassa").to_uppercase();
+        let punto = testo("punto_vendita");
+        scrivi_stato("in_corso", "Registrazione in corso...", &codice_cassa);
+        let pw = nuova_password();
+        if !imposta_password(&pw) {
+            scrivi_stato("errore", "Impossibile impostare la password sulla cassa.", &codice_cassa);
+            return;
+        }
+        let (hw, modello, versione_os) = dati_dispositivo();
+        let corpo = json!({
+            "codice": codice,
+            "codice_cassa": codice_cassa,
+            "rustdesk_id": Config::get_id(),
+            "password": pw,
+            "sistema": "android",
+            "hostname": modello,
+            "hw_uuid": hw,
+            "versione_os": versione_os,
+            "versione_rustdesk": crate::VERSION,
+            "punto_vendita": punto,
+        });
+        match post("/api/attivazione", &corpo, "") {
+            Ok((200, v)) => {
+                let token = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
+                if token.is_empty() || !scrivi_file(FILE_TOKEN, token) {
+                    scrivi_stato("errore", "Risposta del registro non valida.", &codice_cassa);
+                    return;
+                }
+                rimuovi_file(FILE_SOSPESO);
+                scrivi_stato("attivata", "Cassa registrata nella rubrica BM Assistenza.", &codice_cassa);
+                log::info!("BM: cassa {} attivata", codice_cassa);
+            }
+            Ok((_, v)) => {
+                let errore = v.get("errore").and_then(|e| e.as_str()).unwrap_or("errore del registro");
+                scrivi_stato("errore", errore, &codice_cassa);
+            }
+            Err(e) => {
+                scrivi_stato("errore", &format!("Registro non raggiungibile: {}", e), &codice_cassa);
+            }
+        }
+    }
+
+    fn consegna(token: &str, pw: &str) -> bool {
+        match post("/api/dispositivo/password", &json!({"password": pw}), token) {
+            Ok((200, _)) => {
+                rimuovi_file(FILE_SOSPESO);
+                log::info!("BM: nuova password consegnata al registro");
+                true
+            }
+            _ => {
+                log::warn!("BM: consegna della password non riuscita, ritento");
+                false
+            }
+        }
+    }
+
+    /// Un giro dell'agente; restituisce i secondi da attendere prima del prossimo.
+    fn giro_agente() -> u64 {
+        let token = leggi_file(FILE_TOKEN);
+        if token.is_empty() {
+            return 60;
+        }
+        // una password cambiata ma non consegnata va consegnata prima di tutto
+        let sospesa = leggi_file(FILE_SOSPESO);
+        if !sospesa.is_empty() && !consegna(&token, &sospesa) {
+            return 120;
+        }
+        let (_, modello, versione_os) = dati_dispositivo();
+        let corpo = json!({
+            "rustdesk_id": Config::get_id(),
+            "versione_rustdesk": crate::VERSION,
+            "hostname": modello,
+            "versione_os": versione_os,
+        });
+        let intervallo = match post("/api/dispositivo/stato", &corpo, &token) {
+            Ok((200, v)) => {
+                if v.get("rigenera").and_then(|r| r.as_bool()).unwrap_or(false) {
+                    let pw = nuova_password();
+                    if scrivi_file(FILE_SOSPESO, &pw) && imposta_password(&pw) {
+                        consegna(&token, &pw);
+                    } else {
+                        rimuovi_file(FILE_SOSPESO);
+                        log::error!("BM: impostazione della nuova password non riuscita");
+                    }
+                }
+                v.get("intervallo").and_then(|i| i.as_u64()).unwrap_or(INTERVALLO_PREDEFINITO)
+            }
+            Ok((401, _)) => {
+                log::warn!("BM: dispositivo non riconosciuto o dismesso");
+                INTERVALLO_PREDEFINITO * 6
+            }
+            Ok((s, _)) => {
+                log::warn!("BM: registro HTTP {}", s);
+                INTERVALLO_PREDEFINITO
+            }
+            Err(e) => {
+                log::warn!("BM: registro non raggiungibile: {}", e);
+                INTERVALLO_PREDEFINITO
+            }
+        };
+        intervallo.clamp(60, 3600) + rand::thread_rng().gen_range(0..90)
+    }
+}
+"""
+
+DART_ATTIVAZIONE = """
+/// Personalizzazione casse: attivazione con codice (registro BM Assistenza).
+/// Scrive la richiesta nell'opzione bm-richiesta; la registra il servizio (Rust), che
+/// risponde nell'opzione bm-stato.
+class AttivazioneCard extends StatefulWidget {
+  const AttivazioneCard({Key? key}) : super(key: key);
+
+  @override
+  State<AttivazioneCard> createState() => _AttivazioneCardState();
+}
+
+class _AttivazioneCardState extends State<AttivazioneCard> {
+  final _codice = TextEditingController();
+  final _cassa = TextEditingController();
+  final _punto = TextEditingController();
+  Timer? _timer;
+  String _stato = '';
+  String _messaggio = '';
+  String _codiceCassa = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _leggi();
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _leggi());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _codice.dispose();
+    _cassa.dispose();
+    _punto.dispose();
+    super.dispose();
+  }
+
+  Future<void> _leggi() async {
+    final grezzo = await bind.mainGetOption(key: 'bm-stato');
+    if (!mounted) return;
+    var stato = '';
+    var messaggio = '';
+    var cassa = '';
+    if (grezzo.isNotEmpty) {
+      try {
+        final m = jsonDecode(grezzo) as Map<String, dynamic>;
+        stato = (m['stato'] ?? '').toString();
+        messaggio = (m['messaggio'] ?? '').toString();
+        cassa = (m['codice_cassa'] ?? '').toString();
+      } catch (_) {}
+    }
+    if (_stato == 'in_corso_locale' && stato != 'attivata' && stato != 'errore') {
+      return; // richiesta appena inviata: aspetta la risposta del servizio
+    }
+    if (stato != _stato || messaggio != _messaggio || cassa != _codiceCassa) {
+      setState(() {
+        _stato = stato;
+        _messaggio = messaggio;
+        _codiceCassa = cassa;
+      });
+    }
+  }
+
+  Future<void> _attiva() async {
+    final codice = _codice.text.trim().toUpperCase();
+    final cassa = _cassa.text.trim().toUpperCase();
+    if (codice.isEmpty) {
+      setState(() {
+        _stato = 'errore';
+        _messaggio = 'Inserisci il codice di attivazione.';
+      });
+      return;
+    }
+    if (!RegExp(r'^[A-Z0-9][A-Z0-9_-]{2,31}$').hasMatch(cassa)) {
+      setState(() {
+        _stato = 'errore';
+        _messaggio = 'Codice cassa non valido: da 3 a 32 caratteri, lettere, numeri, - e _.';
+      });
+      return;
+    }
+    await bind.mainSetOption(
+        key: 'bm-richiesta',
+        value: jsonEncode({
+          'codice': codice,
+          'codice_cassa': cassa,
+          'punto_vendita': _punto.text.trim(),
+        }));
+    if (!mounted) return;
+    setState(() {
+      _stato = 'in_corso_locale';
+      _messaggio = 'Registrazione in corso...';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_stato == 'attivata') {
+      return PaddingCard(
+        title: 'Cassa registrata',
+        titleIcon: const Icon(Icons.verified, color: Colors.green),
+        child: Text(
+          _codiceCassa.isEmpty ? _messaggio : 'Codice cassa: $_codiceCassa',
+          style: const TextStyle(fontSize: 16),
+        ),
+      );
+    }
+    final inCorso = _stato == 'in_corso' || _stato == 'in_corso_locale';
+    return PaddingCard(
+      title: 'Attivazione BM Assistenza',
+      titleIcon: const Icon(Icons.key, color: Colors.blue),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('Inserisci i codici forniti da BM Sistemi. La password viene generata e '
+              'registrata automaticamente: non va annotata.'),
+          TextField(
+            controller: _codice,
+            enabled: !inCorso,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(labelText: 'Codice di attivazione'),
+          ),
+          TextField(
+            controller: _cassa,
+            enabled: !inCorso,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(labelText: 'Codice cassa (es. CLI001-PV01-C1)'),
+          ),
+          TextField(
+            controller: _punto,
+            enabled: !inCorso,
+            decoration: const InputDecoration(labelText: 'Punto vendita (facoltativo)'),
+          ),
+          const SizedBox(height: 12),
+          if (_messaggio.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                _messaggio,
+                style: TextStyle(color: _stato == 'errore' ? Colors.red : null),
+              ),
+            ),
+          ElevatedButton(
+            onPressed: inCorso ? null : _attiva,
+            child: Text(inCorso ? 'Registrazione in corso...' : 'Attiva'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+"""
 
 DART_ID_CARD = """
 /// Personalizzazione casse: ID in grande, visibile anche a servizio fermo.
@@ -319,6 +751,35 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
     if cfg.get("nascondi_avviso_password"):
         src.sostituisci(sp, "                        buildPresetPasswordWarningMobile(),\n", "",
                         descr="avviso 'Security Alert' nascosto")
+
+    # 4b. Attivazione con codice (registro BM Assistenza) e agente nel servizio
+    if cfg.get("attivazione"):
+        src.aggiungi_in_fondo("src/common.rs", RUST_ATTIVAZIONE.replace("@@REGISTRO@@", cfg["registro"]),
+                              f"attivazione e agente (registro {cfg['registro']})")
+        src.sostituisci(sp, "import 'dart:async';\n", "import 'dart:async';\nimport 'dart:convert';\n",
+                        descr="import dart:convert")
+        src.sostituisci(sp, "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                        "                        const AttivazioneCard(),\n"
+                        "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                        descr="schermata di attivazione")
+        src.aggiungi_in_fondo(sp, DART_ATTIVAZIONE, "widget AttivazioneCard")
+        src.sostituisci("flutter/android/app/src/main/kotlin/ffi.kt",
+                        "    external fun startServer(app_dir: String, home_dir: String, custom_client_config: String)\n",
+                        "    external fun startServer(app_dir: String, home_dir: String, custom_client_config: String)\n"
+                        "    external fun bmSetDispositivo(androidId: String, modello: String, versione: String)\n",
+                        descr="JNI bmSetDispositivo")
+        src.sostituisci(f"{kt}/MainApplication.kt", "        FFI.onAppStart(applicationContext)\n",
+                        "        FFI.onAppStart(applicationContext)\n"
+                        "        try {\n"
+                        "            val androidId = android.provider.Settings.Secure.getString(\n"
+                        "                contentResolver, android.provider.Settings.Secure.ANDROID_ID) ?: \"\"\n"
+                        "            FFI.bmSetDispositivo(androidId,\n"
+                        "                \"${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\",\n"
+                        "                \"Android ${android.os.Build.VERSION.RELEASE}\")\n"
+                        "        } catch (e: Throwable) {\n"
+                        "            Log.e(TAG, \"bmSetDispositivo: $e\")\n"
+                        "        }\n",
+                        descr="ANDROID_ID, modello e versione alla parte Rust")
 
     # 5. icone e logo (già generate da prepara_fork.py)
     icone = cartella / "icone"
