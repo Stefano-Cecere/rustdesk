@@ -1,8 +1,8 @@
 {
   "nome_app": "BM Assistenza",
   "application_id": "it.bmsistemi.assistenza",
-  "server": "",
-  "chiave": "",
+  "server": "assistenza.bmsistemi.eu",
+  "chiave": "u7f3ZC3hov6uqxQOVqggTwqA5Hh8tw7odX8uO9qCSgA=",
   "colore_sfondo_icona": "#ffffff",
   "avvio_automatico": true,
   "solo_in_entrata": false,
@@ -10,5 +10,5 @@
   "id_bloccato": true,
   "nascondi_avviso_password": true,
   "attivazione": true,
-  "registro": "http://192.168.1.94:8088"
+  "registro": "https://assistenza.bmsistemi.eu"
 }
