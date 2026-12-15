@@ -107,10 +107,15 @@ def carica_config(cartella: Path) -> dict:
             raise Errore(f"config.json: manca '{k}'")
     if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+", cfg["application_id"]):
         raise Errore("config.json: application_id non valido (es. it.tuaazienda.assistenza)")
-    # server e chiave: entrambi o nessuno (nessuno = server pubblici RustDesk, solo per prove)
+    # server e chiave: entrambi o nessuno (nessuno = server pubblici RustDesk, solo per prove).
+    # Con 'attivazione' la chiave NON va scritta qui: la consegna il registro a chi ha un codice valido.
     cfg["server"] = str(cfg.get("server", "")).strip()
     cfg["chiave"] = str(cfg.get("chiave", "")).strip()
-    if bool(cfg["server"]) != bool(cfg["chiave"]):
+    if cfg.get("attivazione"):
+        if cfg["chiave"]:
+            raise Errore("config.json: con 'attivazione' lascia 'chiave' vuota: la consegna il registro "
+                         "(nell'APK e nel fork pubblico la leggerebbe chiunque)")
+    elif bool(cfg["server"]) != bool(cfg["chiave"]):
         raise Errore("config.json: 'server' e 'chiave' vanno compilati insieme (o lasciati vuoti entrambi)")
     if cfg["chiave"] and not re.fullmatch(r"[A-Za-z0-9+/=]{40,60}", cfg["chiave"]):
         raise Errore("config.json: 'chiave' non sembra una chiave RustDesk (contenuto di id_ed25519.pub)")
@@ -174,6 +179,9 @@ def codice_rust(cfg: dict) -> str:
         righe_builtin.append('        b.insert("disable-change-permanent-password".to_owned(), "Y".to_owned());')
     if cfg.get("id_bloccato"):
         righe_builtin.append('        b.insert("disable-change-id".to_owned(), "Y".to_owned());')
+    if cfg.get("attivazione"):
+        # la chiave ricevuta dal registro non deve comparire in Impostazioni > ID/Relay Server
+        righe_builtin.append('        b.insert("hide-server-settings".to_owned(), "Y".to_owned());')
     blocco_hard = ""
     if righe_builtin:
         blocco_hard += (
@@ -213,7 +221,8 @@ RUST_ATTIVAZIONE = r"""
 /// Attivazione con codice e agente per le casse Android (aggiunto da personalizzazione/personalizza.py).
 /// Gira in un thread del processo dell'app (interfaccia o servizio al boot):
 ///  - la schermata "Attivazione" (Dart) scrive l'opzione bm-richiesta;
-///  - qui si genera la password, la si imposta e si registra la cassa sul registro BM Assistenza;
+///  - qui si verifica il codice (il registro risponde con server e chiave RustDesk), si genera la
+///    password, la si imposta e si registra la cassa sul registro BM Assistenza;
 ///  - poi, ogni ~10 minuti, si comunica lo stato e si rigenera la password se la rubrica lo chiede.
 /// La password non viene mai mostrata; il token del dispositivo resta nella cartella privata dell'app.
 #[cfg(target_os = "android")]
@@ -231,6 +240,8 @@ pub mod bm_cassa {
     };
 
     const REGISTRO: &str = "@@REGISTRO@@";
+    // server scritto nell'APK (vuoto = server pubblici, prove). La chiave arriva solo dal registro.
+    const SERVER: &str = "@@SERVER@@";
     const OPT_RICHIESTA: &str = "bm-richiesta";
     const OPT_STATO: &str = "bm-stato";
     const INTERVALLO_PREDEFINITO: u64 = 600;
@@ -364,6 +375,32 @@ pub mod bm_cassa {
         Ok((stato, dati))
     }
 
+    /// Server e chiave dalla risposta del registro. Ok(None): registro di prova senza server aziendale.
+    fn server_da_risposta(v: &Value) -> Result<Option<(String, String)>, &'static str> {
+        let campo = |k: &str| -> String {
+            v.get("rustdesk")
+                .and_then(|r| r.get(k))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned()
+        };
+        let (host, chiave) = (campo("host"), campo("chiave"));
+        match (host.is_empty(), chiave.is_empty()) {
+            (false, false) => Ok(Some((host, chiave))),
+            (true, true) if SERVER.is_empty() => Ok(None),
+            _ => Err("Server RustDesk non configurato sul registro: contatta BM Sistemi."),
+        }
+    }
+
+    /// Stesse opzioni impostate dall'installer Windows; la chiave viene riletta a ogni connessione.
+    fn applica_server(host: &str, chiave: &str) {
+        Config::set_option("custom-rendezvous-server".to_owned(), host.to_owned());
+        Config::set_option("relay-server".to_owned(), host.to_owned());
+        Config::set_option("key".to_owned(), chiave.to_owned());
+        crate::rendezvous_mediator::RendezvousMediator::restart();
+    }
+
     fn attiva(richiesta: &str) {
         let r: Value = serde_json::from_str(richiesta).unwrap_or(Value::Null);
         let testo = |k: &str| -> String {
@@ -373,6 +410,25 @@ pub mod bm_cassa {
         let codice_cassa = testo("codice_cassa").to_uppercase();
         let punto = testo("punto_vendita");
         scrivi_stato("in_corso", "Registrazione in corso...", &codice_cassa);
+        // prima il codice: se non è valido la cassa resta com'era
+        let server = match post("/api/attivazione/verifica", &json!({"codice": codice}), "") {
+            Ok((200, v)) => match server_da_risposta(&v) {
+                Ok(s) => s,
+                Err(e) => {
+                    scrivi_stato("errore", e, &codice_cassa);
+                    return;
+                }
+            },
+            Ok((_, v)) => {
+                let errore = v.get("errore").and_then(|e| e.as_str()).unwrap_or("errore del registro");
+                scrivi_stato("errore", errore, &codice_cassa);
+                return;
+            }
+            Err(e) => {
+                scrivi_stato("errore", &format!("Registro non raggiungibile: {}", e), &codice_cassa);
+                return;
+            }
+        };
         let pw = nuova_password();
         if !imposta_password(&pw) {
             scrivi_stato("errore", "Impossibile impostare la password sulla cassa.", &codice_cassa);
@@ -399,6 +455,9 @@ pub mod bm_cassa {
                     return;
                 }
                 rimuovi_file(FILE_SOSPESO);
+                if let Some((host, chiave)) = &server {
+                    applica_server(host, chiave);
+                }
                 scrivi_stato("attivata", "Cassa registrata nella rubrica BM Assistenza.", &codice_cassa);
                 log::info!("BM: cassa {} attivata", codice_cassa);
             }
@@ -684,9 +743,12 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
         src.sostituisci_re(conf, r'^pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[[^\]]*\];',
                            f'pub const RENDEZVOUS_SERVERS: &[&str] = &[{stringa_rust(cfg["server"])}];',
                            "server ID/relay")
-        src.sostituisci_re(conf, r'^pub const RS_PUB_KEY: &str = "[^"]*";',
-                           f'pub const RS_PUB_KEY: &str = {stringa_rust(cfg["chiave"])};',
-                           "chiave pubblica")
+        if cfg["chiave"]:
+            src.sostituisci_re(conf, r'^pub const RS_PUB_KEY: &str = "[^"]*";',
+                               f'pub const RS_PUB_KEY: &str = {stringa_rust(cfg["chiave"])};',
+                               "chiave pubblica")
+        else:
+            src.log.append("--  chiave non inclusa nell'APK: la consegna il registro all'attivazione")
     else:
         src.log.append("--  server e chiave non indicati: restano i server pubblici di RustDesk (solo per prove)")
     if cfg.get("nome_interno"):
@@ -754,7 +816,8 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
 
     # 4b. Attivazione con codice (registro BM Assistenza) e agente nel servizio
     if cfg.get("attivazione"):
-        src.aggiungi_in_fondo("src/common.rs", RUST_ATTIVAZIONE.replace("@@REGISTRO@@", cfg["registro"]),
+        src.aggiungi_in_fondo("src/common.rs", RUST_ATTIVAZIONE.replace("@@REGISTRO@@", cfg["registro"])
+                              .replace("@@SERVER@@", cfg["server"]),
                               f"attivazione e agente (registro {cfg['registro']})")
         src.sostituisci(sp, "import 'dart:async';\n", "import 'dart:async';\nimport 'dart:convert';\n",
                         descr="import dart:convert")
