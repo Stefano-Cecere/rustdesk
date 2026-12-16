@@ -11,7 +11,8 @@ Cosa cambia:
   - nome dell'app, applicationId Android, icone e logo
   - (opzionale) nome interno: testi nell'app e nome del file di configurazione
   - impostazioni bloccate: solo password permanente, niente "accetta con clic"
-  - avvio automatico all'accensione attivo di default
+  - avvio automatico: all'accensione, all'apertura dell'app e subito dopo l'attivazione,
+    e richiesta guidata di tutti i permessi mancanti (dipendono dalla versione di Android)
   - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
     anche prima di avviare il servizio
   - (opzionale) attivazione con codice: password casuale per cassa, registrazione e agente
@@ -208,6 +209,9 @@ pub fn {MARCATORE}() {{
         let mut s = config::OVERWRITE_SETTINGS.write().unwrap();
         s.insert("verification-method".to_owned(), "use-permanent-password".to_owned());
         s.insert("approve-mode".to_owned(), "password".to_owned());
+        // RustDesk salva "N" quando l'Accessibilità si interrompe e al boot non lo ripristina:
+        // il controllo dipende solo dal servizio di Accessibilità
+        s.insert("enable-keyboard".to_owned(), "Y".to_owned());
     }}
     config::DEFAULT_LOCAL_SETTINGS
         .write()
@@ -727,6 +731,235 @@ class _IdCassaCardState extends State<IdCassaCard> {
 }
 """
 
+DART_AVVIO = """
+/// Personalizzazione casse: avvia il servizio all'apertura dell'app (dopo l'attivazione, se
+/// prevista) e mostra i permessi che mancano per l'avvio all'accensione.
+class AvvioCassaCard extends StatefulWidget {
+  const AvvioCassaCard({Key? key}) : super(key: key);
+
+  @override
+  State<AvvioCassaCard> createState() => _AvvioCassaCardState();
+}
+
+class _AvvioCassaCardState extends State<AvvioCassaCard> {
+  static const _richiedeAttivazione = @@ATTIVAZIONE@@;
+  // statico: un solo tentativo per apertura dell'app, così "Annulla" non riapre la richiesta
+  static bool _tentato = false;
+  static final Set<String> _chiesti = {};
+
+  // non è un permesso normale: è il servizio di Accessibilità
+  static const _input = 'controllo-input';
+
+  Timer? _timer;
+  bool _occupato = false;
+  List<String> _mancanti = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _controlla());
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) => _controlla());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<bool> _attivata() async {
+    if (!_richiedeAttivazione) return true;
+    final grezzo = await bind.mainGetOption(key: 'bm-stato');
+    if (grezzo.isEmpty) return false;
+    try {
+      return (jsonDecode(grezzo) as Map<String, dynamic>)['stato'] == 'attivata';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _controlla() async {
+    if (_occupato || !mounted) return;
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    _occupato = true;
+    try {
+      // aggiorna lo stato di cattura schermo e controllo input
+      await gFFI.invokeMethod('check_service');
+      final pronta = await _attivata();
+      final mancanti = <String>[];
+      if (pronta) {
+        // fino ad Android 5.1 questi permessi sono concessi con l'installazione
+        final servono = [
+          if (androidVersion >= 23) kSystemAlertWindow,
+          if (androidVersion >= 23) kRequestIgnoreBatteryOptimizations,
+          // prima di Android 11 il sistema non permette di catturare l'audio
+          if (androidVersion >= 30) kRecordAudio,
+          if (androidVersion >= 33) kAndroid13Notification,
+        ];
+        for (final permesso in servono) {
+          if (!await AndroidPermissionManager.check(permesso)) {
+            mancanti.add(permesso);
+          }
+        }
+        if (!gFFI.serverModel.inputOk) mancanti.insert(0, _input);
+        if (androidVersion >= 30 && !mancanti.contains(kRecordAudio)) {
+          await _riaccendiAudio();
+        }
+      }
+      if (!mounted) return;
+      if (mancanti.join() != _mancanti.join()) {
+        setState(() => _mancanti = mancanti);
+      }
+      if (pronta && !_tentato) {
+        _tentato = true;
+        await _avvia();
+      } else if (pronta && gFFI.serverModel.mediaOk) {
+        // solo a servizio avviato: così non si sovrappone alla richiesta "Avvia ora"
+        await _chiediProssimo();
+      }
+    } catch (e) {
+      debugPrint('AvvioCassaCard: $e');
+    } finally {
+      _occupato = false;
+    }
+  }
+
+  /// RustDesk spegne l'audio quando manca il permesso e non lo riaccende dopo averlo ottenuto:
+  /// lo si riaccende una volta sola, poi vale la scelta fatta con l'interruttore.
+  Future<void> _riaccendiAudio() async {
+    const riacceso = 'bm-audio-riacceso';
+    if (bind.mainGetLocalOption(key: riacceso) == 'Y') return;
+    await bind.mainSetOption(key: kOptionEnableAudio, value: defaultOptionYes);
+    await bind.mainSetLocalOption(key: riacceso, value: 'Y');
+    await gFFI.serverModel.checkAndroidPermission();
+  }
+
+  /// Apre la richiesta di Android. Non si aspetta l'esito: se il permesso è negato Android non
+  /// risponde, quindi lo rilegge _controlla quando si torna nell'app.
+  void _consenti(String permesso) {
+    if (permesso == _input) {
+      AndroidPermissionManager.startAction(kActionAccessibilitySettings);
+    } else {
+      AndroidPermissionManager.request(permesso);
+    }
+  }
+
+  /// Chiede i permessi mancanti uno alla volta, una volta per apertura dell'app.
+  Future<void> _chiediProssimo() async {
+    final daChiedere = _mancanti.where((p) => !_chiesti.contains(p));
+    if (daChiedere.isEmpty) return;
+    final permesso = daChiedere.first;
+    _chiesti.add(permesso);
+    // queste due schermate di Android non spiegano cosa fare: prima un avviso
+    if (permesso == _input || permesso == kSystemAlertWindow) {
+      var testo = 'Nella prossima schermata attiva @@NOME@@, poi torna qui. '
+          'Serve per ripartire da sola quando si accende la cassa.';
+      if (permesso == _input) {
+        testo = 'Nella prossima schermata apri @@NOME@@, attivala e conferma, poi torna '
+            'qui. Senza, il tecnico vede lo schermo ma non può toccarlo.';
+        if (androidVersion >= 33) {
+          testo += ' Se la voce è bloccata: Impostazioni, App, @@NOME@@, menu in alto a '
+              'destra, "Consenti impostazioni con restrizioni".';
+        }
+      }
+      final procedi = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: Text(_nome(permesso)),
+          content: Text(testo),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Più tardi'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Continua'),
+            ),
+          ],
+        ),
+      );
+      if (procedi != true) return;
+    }
+    _consenti(permesso);
+    // lascia aprire la schermata di Android prima del prossimo controllo
+    await Future.delayed(const Duration(seconds: 2));
+  }
+
+  Future<void> _avvia() async {
+    // Le versioni precedenti spegnevano l'avvio all'accensione aprendo le Impostazioni senza
+    // permessi: lo riaccende una volta sola, poi vale la scelta fatta nelle Impostazioni.
+    const ripristinato = 'bm-avvio-ripristinato';
+    if (bind.mainGetLocalOption(key: ripristinato) != 'Y') {
+      await gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, true);
+      await bind.mainSetLocalOption(key: ripristinato, value: 'Y');
+    }
+    if (gFFI.serverModel.isStart) return;
+    // fino ad Android 9 la richiesta di cattura schermo ha la casella "Non mostrare più":
+    // va spuntata, altrimenti la richiesta torna a ogni accensione
+    const avvisato = 'bm-avviso-cattura';
+    if (androidVersion < 29 && bind.mainGetLocalOption(key: avvisato) != 'Y') {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: const Text('Cattura dello schermo'),
+          content: const Text('Nella prossima finestra spunta "Non mostrare più", '
+              'poi tocca "Avvia ora". Così la richiesta non torna a ogni accensione.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Continua'),
+            ),
+          ],
+        ),
+      );
+      await bind.mainSetLocalOption(key: avvisato, value: 'Y');
+    }
+    await gFFI.serverModel.startService();
+  }
+
+  String _nome(String permesso) {
+    if (permesso == _input) return 'Controllo input (Accessibilità)';
+    if (permesso == kRecordAudio) return 'Audio';
+    if (permesso == kSystemAlertWindow) return 'Mostra sopra altre app';
+    if (permesso == kRequestIgnoreBatteryOptimizations) {
+      return 'Batteria senza restrizioni';
+    }
+    return 'Notifiche';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_mancanti.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return PaddingCard(
+      title: 'Avvio automatico',
+      titleIcon: const Icon(Icons.power_settings_new, color: Colors.orange),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('Concedi questi permessi: servono per il controllo completo '
+              'della cassa e per ripartire da soli quando si accende.'),
+          for (final permesso in _mancanti)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: ElevatedButton(
+                onPressed: () => _consenti(permesso),
+                child: Text('Consenti: ${_nome(permesso)}'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+"""
 
 def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
     cfg = carica_config(cartella)
@@ -792,6 +1025,39 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "getBoolean(KEY_START_ON_BOOT_OPT, true)", descr="avvio all'accensione (boot)")
         src.sostituisci(f"{kt}/MainActivity.kt", "getBoolean(KEY_START_ON_BOOT_OPT, false)",
                         "getBoolean(KEY_START_ON_BOOT_OPT, true)", descr="avvio all'accensione (interruttore)")
+        # Per aprire la richiesta di cattura dal servizio serve "mostra sopra altre app" solo da
+        # Android 10. Il permesso batteria non serve per partire, solo per restare attivi.
+        src.sostituisci(f"{kt}/BootReceiver.kt",
+                        "if (!XXPermissions.isGranted(context, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, SYSTEM_ALERT_WINDOW)){",
+                        "if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&\n"
+                        "                !XXPermissions.isGranted(context, SYSTEM_ALERT_WINDOW)) {",
+                        descr="permessi richiesti al boot secondo la versione di Android")
+        src.sostituisci(f"{kt}/BootReceiver.kt",
+                        '"REQUEST_IGNORE_BATTERY_OPTIMIZATIONS or SYSTEM_ALERT_WINDOW is not granted"',
+                        '"SYSTEM_ALERT_WINDOW is not granted"', descr="messaggio di log al boot")
+        src.sostituisci(f"{kt}/BootReceiver.kt",
+                        "import android.Manifest.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS\n", "",
+                        descr="import non più usato")
+        imp = "flutter/lib/mobile/pages/settings_page.dart"
+        src.sostituisci(imp,
+                        "          enableStartOnBoot = false;\n"
+                        "          gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);\n",
+                        "          enableStartOnBoot = false;\n",
+                        descr="aprire le Impostazioni non spegne l'avvio automatico")
+        src.sostituisci(imp,
+                        '          "checkAndUpdateStartOnBoot and set _enableStartOnBoot -> false");\n'
+                        "      gFFI.invokeMethod(AndroidChannel.kSetStartOnBootOpt, false);\n",
+                        '          "checkAndUpdateStartOnBoot and set _enableStartOnBoot -> false");\n',
+                        descr="tornare nelle Impostazioni non spegne l'avvio automatico")
+        src.sostituisci(imp,
+                        "    // start on boot depends on ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS and SYSTEM_ALERT_WINDOW\n"
+                        "    if (_hasIgnoreBattery && !_ignoreBatteryOpt) {\n"
+                        "      return false;\n    }\n"
+                        "    if (!await AndroidPermissionManager.check(kSystemAlertWindow)) {\n",
+                        "    // stesse condizioni di BootReceiver.kt\n"
+                        "    if (androidVersion >= 29 &&\n"
+                        "        !await AndroidPermissionManager.check(kSystemAlertWindow)) {\n",
+                        descr="interruttore coerente con i permessi richiesti al boot")
     src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
 
     # 4. Interfaccia: apre su "Condividi schermo" e mostra l'ID subito
@@ -814,13 +1080,15 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
         src.sostituisci(sp, "                        buildPresetPasswordWarningMobile(),\n", "",
                         descr="avviso 'Security Alert' nascosto")
 
+    if cfg.get("attivazione") or cfg.get("avvio_automatico", True):
+        src.sostituisci(sp, "import 'dart:async';\n", "import 'dart:async';\nimport 'dart:convert';\n",
+                        descr="import dart:convert")
+
     # 4b. Attivazione con codice (registro BM Assistenza) e agente nel servizio
     if cfg.get("attivazione"):
         src.aggiungi_in_fondo("src/common.rs", RUST_ATTIVAZIONE.replace("@@REGISTRO@@", cfg["registro"])
                               .replace("@@SERVER@@", cfg["server"]),
                               f"attivazione e agente (registro {cfg['registro']})")
-        src.sostituisci(sp, "import 'dart:async';\n", "import 'dart:async';\nimport 'dart:convert';\n",
-                        descr="import dart:convert")
         src.sostituisci(sp, "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
                         "                        const AttivazioneCard(),\n"
                         "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
@@ -843,6 +1111,17 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "            Log.e(TAG, \"bmSetDispositivo: $e\")\n"
                         "        }\n",
                         descr="ANDROID_ID, modello e versione alla parte Rust")
+
+    # 4c. Avvio del servizio all'apertura e permessi (dopo 4b: il riquadro sta sotto l'attivazione)
+    if cfg.get("avvio_automatico", True):
+        src.sostituisci(sp, "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                        "                        const AvvioCassaCard(),\n"
+                        "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                        descr="avvio del servizio e permessi")
+        src.aggiungi_in_fondo(sp, DART_AVVIO.replace(
+            "@@ATTIVAZIONE@@", "true" if cfg.get("attivazione") else "false").replace(
+            "@@NOME@@", nome.replace("'", "\\'")), "widget AvvioCassaCard")
+
 
     # 5. icone e logo (già generate da prepara_fork.py)
     icone = cartella / "icone"
