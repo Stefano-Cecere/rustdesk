@@ -1070,6 +1070,12 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "        !await AndroidPermissionManager.check(kSystemAlertWindow)) {\n",
                         descr="interruttore coerente con i permessi richiesti al boot")
     src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
+    src.sostituisci(f"{kt}/MainService.kt", 'const val DEFAULT_NOTIFY_TITLE = "RustDesk"',
+                    f'const val DEFAULT_NOTIFY_TITLE = "{nome}"', descr="titolo della notifica")
+    src.sostituisci(f"{kt}/MainService.kt", 'val channelName = "RustDesk Service"',
+                    f'val channelName = "{nome}"', descr="nome del canale di notifica")
+    src.sostituisci(f"{kt}/MainService.kt", 'description = "RustDesk Service Channel"',
+                    f'description = "{nome}"', descr="descrizione del canale di notifica")
     # RustDesk segna l'icona galleggiante come creata anche se addView fallisce (manca "mostra
     # sopra altre app"): alla chiusura removeView lancia un'eccezione e l'app va in crash
     src.sostituisci(f"{kt}/FloatingWindowService.kt",
