@@ -37,6 +37,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 MARCATORE = "applica_impostazioni_cassa"
 
@@ -91,6 +92,11 @@ class Sorgente:
         for p, testo in self.file.items():
             if testo != self.originali[p]:
                 p.write_text(testo, encoding="utf-8")
+
+
+def stringa_dart(s: str) -> str:
+    """Letterale stringa Dart tra apici singoli."""
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("$", "\\$") + "'"
 
 
 def stringa_rust(s: str) -> str:
@@ -222,6 +228,11 @@ pub fn {MARCATORE}() {{
         .write()
         .unwrap()
         .insert("disable-floating-window".to_owned(), "Y".to_owned());
+    // niente "Powered by RustDesk" nelle Impostazioni
+    config::BUILTIN_SETTINGS
+        .write()
+        .unwrap()
+        .insert("hide-powered-by-me".to_owned(), "Y".to_owned());
 {blocco_hard}{avvio_bm}}}
 """
 
@@ -398,7 +409,7 @@ pub mod bm_cassa {
         match (host.is_empty(), chiave.is_empty()) {
             (false, false) => Ok(Some((host, chiave))),
             (true, true) if SERVER.is_empty() => Ok(None),
-            _ => Err("Server RustDesk non configurato sul registro: contatta l'assistenza."),
+            _ => Err("Server non configurato sul registro: contatta l'assistenza."),
         }
     }
 
@@ -1030,6 +1041,22 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
     src.sostituisci_re("flutter/android/app/src/main/res/values/ic_launcher_background.xml",
                        r'(<color name="ic_launcher_background">)#[0-9a-fA-F]{6}(</color>)',
                        r"\g<1>" + cfg.get("colore_sfondo_icona", "#ffffff") + r"\g<2>", "colore sfondo icona")
+    # Impostazioni > Info: sito nostro al posto di rustdesk.com, niente informativa privacy di RustDesk
+    sito = (cfg.get("registro") or (f"https://{cfg['server']}" if cfg.get("server") else "")).rstrip("/")
+    imp = "flutter/lib/mobile/pages/settings_page.dart"
+    if sito:
+        src.sostituisci(imp, "'https://rustdesk.com/'", stringa_dart(sito + "/"), volte=2, descr="link al sito")
+        src.sostituisci(imp, "Text('rustdesk.com',", f"Text({stringa_dart(urlparse(sito).netloc)},", volte=2,
+                        descr="testo del sito")
+    src.sostituisci(imp,
+                    "            SettingsTile(\n"
+                    "              title: Text(translate(\"Privacy Statement\")),\n"
+                    "              onPressed: (context) =>\n"
+                    "                  launchUrlString('https://rustdesk.com/privacy.html'),\n"
+                    "              leading: Icon(Icons.privacy_tip),\n"
+                    "            )\n", "", descr="voce informativa privacy di RustDesk")
+    src.sostituisci(imp, "import 'package:url_launcher/url_launcher_string.dart';\n", "",
+                    descr="import non più usato")
     kt = "flutter/android/app/src/main/kotlin/com/carriez/flutter_hbb"
     if cfg.get("avvio_automatico", True):
         src.sostituisci(f"{kt}/BootReceiver.kt", "getBoolean(KEY_START_ON_BOOT_OPT, false)",
