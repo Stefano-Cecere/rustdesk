@@ -1,14 +1,15 @@
 {
-  "nome_app": "BM Assistenza",
-  "application_id": "it.bmsistemi.assistenza",
-  "server": "assistenza.bmsistemi.eu",
+  "nome_app": "NextSupport",
+  "nome_interno": "NextSupport",
+  "application_id": "it.bmsistemi.nextsupport",
+  "server": "nextsupport.bmsistemi.eu",
   "chiave": "",
-  "colore_sfondo_icona": "#ffffff",
+  "colore_sfondo_icona": "#0b8cb6",
   "avvio_automatico": true,
   "solo_in_entrata": false,
   "password_bloccata": true,
   "id_bloccato": true,
   "nascondi_avviso_password": true,
   "attivazione": true,
-  "registro": "https://assistenza.bmsistemi.eu"
+  "registro": "https://nextsupport.bmsistemi.eu"
 }

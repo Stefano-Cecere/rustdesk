@@ -2,7 +2,7 @@
 # flutter-build.yml del tag 1.5.5. Non modificarlo a mano: rilancia prepara_fork.py.
 #
 # Avvio: GitHub > Actions > "APK cassa personalizzata" > Run workflow.
-# Risultato: artifact "bm-assistenza-<versione>-universale.apk" (firmato con la tua chiave).
+# Risultato: artifact "nextsupport-<versione>-universale.apk" (firmato con la tua chiave).
 name: APK cassa personalizzata
 
 on:
@@ -583,6 +583,6 @@ jobs:
         if: env.ANDROID_SIGNING_KEY != null
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bm-assistenza-${{ env.VERSION }}-universale.apk
+          name: nextsupport-${{ env.VERSION }}-universale.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 

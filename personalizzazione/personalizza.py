@@ -16,7 +16,7 @@ Cosa cambia:
   - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
     anche prima di avviare il servizio
   - (opzionale) attivazione con codice: password casuale per cassa, registrazione e agente
-    verso il registro BM Assistenza (alternativa alla password fissa)
+    verso il registro delle casse (alternativa alla password fissa)
   - (opzionale) password fissa (dal secret GitHub CASSA_PASSWORD, salvata come hash),
     blocco del cambio password e del cambio ID, avviso "Security Alert" nascosto,
     modalità solo-in-entrata
@@ -133,7 +133,7 @@ def carica_config(cartella: Path) -> dict:
             raise Errore("config.json: 'attivazione' e 'password_fissa' sono alternativi (con l'attivazione "
                          "la password la genera ogni cassa)")
         if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?/?", str(cfg.get("registro", ""))):
-            raise Errore("config.json: con 'attivazione' serve 'registro', es. https://assistenza.bmsistemi.eu")
+            raise Errore("config.json: con 'attivazione' serve 'registro', es. https://nextsupport.bmsistemi.eu")
     return cfg
 
 
@@ -217,6 +217,11 @@ pub fn {MARCATORE}() {{
         .write()
         .unwrap()
         .insert("show-scam-warning".to_owned(), "N".to_owned());
+    // icona galleggiante spenta di base: si può riaccendere dalle Impostazioni
+    config::DEFAULT_LOCAL_SETTINGS
+        .write()
+        .unwrap()
+        .insert("disable-floating-window".to_owned(), "Y".to_owned());
 {blocco_hard}{avvio_bm}}}
 """
 
@@ -226,7 +231,7 @@ RUST_ATTIVAZIONE = r"""
 /// Gira in un thread del processo dell'app (interfaccia o servizio al boot):
 ///  - la schermata "Attivazione" (Dart) scrive l'opzione bm-richiesta;
 ///  - qui si verifica il codice (il registro risponde con server e chiave RustDesk), si genera la
-///    password, la si imposta e si registra la cassa sul registro BM Assistenza;
+///    password, la si imposta e si registra la cassa sul registro;
 ///  - poi, ogni ~10 minuti, si comunica lo stato e si rigenera la password se la rubrica lo chiede.
 /// La password non viene mai mostrata; il token del dispositivo resta nella cartella privata dell'app.
 #[cfg(target_os = "android")]
@@ -393,7 +398,7 @@ pub mod bm_cassa {
         match (host.is_empty(), chiave.is_empty()) {
             (false, false) => Ok(Some((host, chiave))),
             (true, true) if SERVER.is_empty() => Ok(None),
-            _ => Err("Server RustDesk non configurato sul registro: contatta BM Sistemi."),
+            _ => Err("Server RustDesk non configurato sul registro: contatta l'assistenza."),
         }
     }
 
@@ -462,7 +467,7 @@ pub mod bm_cassa {
                 if let Some((host, chiave)) = &server {
                     applica_server(host, chiave);
                 }
-                scrivi_stato("attivata", "Cassa registrata nella rubrica BM Assistenza.", &codice_cassa);
+                scrivi_stato("attivata", "Cassa registrata nella rubrica.", &codice_cassa);
                 log::info!("BM: cassa {} attivata", codice_cassa);
             }
             Ok((_, v)) => {
@@ -539,7 +544,7 @@ pub mod bm_cassa {
 """
 
 DART_ATTIVAZIONE = """
-/// Personalizzazione casse: attivazione con codice (registro BM Assistenza).
+/// Personalizzazione casse: attivazione con codice (registro delle casse).
 /// Scrive la richiesta nell'opzione bm-richiesta; la registra il servizio (Rust), che
 /// risponde nell'opzione bm-stato.
 class AttivazioneCard extends StatefulWidget {
@@ -645,13 +650,14 @@ class _AttivazioneCardState extends State<AttivazioneCard> {
     }
     final inCorso = _stato == 'in_corso' || _stato == 'in_corso_locale';
     return PaddingCard(
-      title: 'Attivazione BM Assistenza',
+      title: 'Attivazione @@NOME@@',
       titleIcon: const Icon(Icons.key, color: Colors.blue),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Inserisci i codici forniti da BM Sistemi. La password viene generata e '
-              'registrata automaticamente: non va annotata.'),
+          const Text('Inserisci il codice di attivazione e il codice cassa che ti sono stati '
+              'forniti. La password viene generata e registrata automaticamente: non va '
+              'annotata.'),
           TextField(
             controller: _codice,
             enabled: !inCorso,
@@ -792,7 +798,8 @@ class _AvvioCassaCardState extends State<AvvioCassaCard> {
       if (pronta) {
         // fino ad Android 5.1 questi permessi sono concessi con l'installazione
         final servono = [
-          if (androidVersion >= 23) kSystemAlertWindow,
+          // "mostra sopra altre app" serve solo per l'avvio al boot, da Android 10
+          if (androidVersion >= 29) kSystemAlertWindow,
           if (androidVersion >= 23) kRequestIgnoreBatteryOptimizations,
           // prima di Android 11 il sistema non permette di catturare l'audio
           if (androidVersion >= 30) kRecordAudio,
@@ -803,7 +810,11 @@ class _AvvioCassaCardState extends State<AvvioCassaCard> {
             mancanti.add(permesso);
           }
         }
-        if (!gFFI.serverModel.inputOk) mancanti.insert(0, _input);
+        // dopo "mostra sopra altre app": la schermata dell'Accessibilità manda l'app in
+        // secondo piano e RustDesk prova a mostrare l'icona galleggiante
+        if (!gFFI.serverModel.inputOk) {
+          mancanti.insert(mancanti.contains(kSystemAlertWindow) ? 1 : 0, _input);
+        }
         if (androidVersion >= 30 && !mancanti.contains(kRecordAudio)) {
           await _riaccendiAudio();
         }
@@ -1059,6 +1070,21 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "        !await AndroidPermissionManager.check(kSystemAlertWindow)) {\n",
                         descr="interruttore coerente con i permessi richiesti al boot")
     src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
+    # RustDesk segna l'icona galleggiante come creata anche se addView fallisce (manca "mostra
+    # sopra altre app"): alla chiusura removeView lancia un'eccezione e l'app va in crash
+    src.sostituisci(f"{kt}/FloatingWindowService.kt",
+                    "        if (viewCreated) {\n"
+                    "            windowManager.removeView(floatingView)\n"
+                    "        }\n",
+                    "        if (viewCreated) {\n"
+                    "            try {\n"
+                    "                windowManager.removeView(floatingView)\n"
+                    "            } catch (e: Exception) {\n"
+                    "                Log.d(logTag, \"removeView failed: $e\")\n"
+                    "            }\n"
+                    "            viewCreated = false\n"
+                    "        }\n",
+                    descr="icona galleggiante: niente crash se non era stata mostrata")
 
     # 4. Interfaccia: apre su "Condividi schermo" e mostra l'ID subito
     src.sostituisci("flutter/lib/mobile/pages/home_page.dart",
@@ -1084,7 +1110,7 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
         src.sostituisci(sp, "import 'dart:async';\n", "import 'dart:async';\nimport 'dart:convert';\n",
                         descr="import dart:convert")
 
-    # 4b. Attivazione con codice (registro BM Assistenza) e agente nel servizio
+    # 4b. Attivazione con codice (registro delle casse) e agente nel servizio
     if cfg.get("attivazione"):
         src.aggiungi_in_fondo("src/common.rs", RUST_ATTIVAZIONE.replace("@@REGISTRO@@", cfg["registro"])
                               .replace("@@SERVER@@", cfg["server"]),
@@ -1093,7 +1119,8 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "                        const AttivazioneCard(),\n"
                         "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
                         descr="schermata di attivazione")
-        src.aggiungi_in_fondo(sp, DART_ATTIVAZIONE, "widget AttivazioneCard")
+        src.aggiungi_in_fondo(sp, DART_ATTIVAZIONE.replace("@@NOME@@", nome.replace("'", "\\'")),
+                              "widget AttivazioneCard")
         src.sostituisci("flutter/android/app/src/main/kotlin/ffi.kt",
                         "    external fun startServer(app_dir: String, home_dir: String, custom_client_config: String)\n",
                         "    external fun startServer(app_dir: String, home_dir: String, custom_client_config: String)\n"
