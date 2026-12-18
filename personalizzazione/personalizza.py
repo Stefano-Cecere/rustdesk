@@ -1157,7 +1157,8 @@ internal class TocchiAndroid5(private val servizio: AccessibilityService) {
             // solo la prima: non si deve premere qualcosa che sta dietro
             if (r.contains(px, py)) return cerca(finestra.root, px, py, adatto)
         }
-        return null
+        // Android 5 a volte non elenca la finestra in primo piano (es. la schermata Home)
+        return cerca(servizio.rootInActiveWindow, px, py, adatto)
     }
 
     private fun cerca(
@@ -1330,6 +1331,15 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                     "    override fun onDestroy() {\n        ctx = null\n"
                     "        if (tocchiAndroid5.isInitialized()) tocchiAndroid5.value.chiudi()\n",
                     descr="chiusura del gestore dei tocchi")
+    src.sostituisci(inp, "        setServiceInfo(info)\n",
+                    "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {\n"
+                    "            // senza eventi Android non aggiorna gli elementi che il servizio tiene in memoria\n"
+                    "            // e dopo un cambio di schermata i clic non trovano più nulla\n"
+                    "            info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK\n"
+                    "            info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC\n"
+                    "        }\n"
+                    "        setServiceInfo(info)\n",
+                    descr="eventi di accessibilità su Android 5 e 6")
     src.aggiungi_in_fondo(inp, KOTLIN_TOCCHI_ANDROID5, "classe TocchiAndroid5")
     src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
     src.sostituisci(f"{kt}/MainService.kt", 'const val DEFAULT_NOTIFY_TITLE = "RustDesk"',
