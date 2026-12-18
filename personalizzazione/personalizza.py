@@ -15,6 +15,7 @@ Cosa cambia:
     e richiesta guidata di tutti i permessi mancanti (dipendono dalla versione di Android)
   - all'apertura l'app mostra subito la pagina "Condividi schermo" con l'ID in grande,
     anche prima di avviare il servizio
+  - controllo su Android 5 e 6 con le azioni di accessibilità (clic, scorrimento), con avviso
   - (opzionale) attivazione con codice: password casuale per cassa, registrazione e agente
     verso il registro delle casse (alternativa alla password fissa)
   - (opzionale) password fissa (dal secret GitHub CASSA_PASSWORD, salvata come hash),
@@ -983,6 +984,218 @@ class _AvvioCassaCardState extends State<AvvioCassaCard> {
 }
 """
 
+# Android 5 e 6 non hanno dispatchGesture (API 24): i clic del tecnico andrebbero persi.
+KOTLIN_TOCCHI_ANDROID5 = """
+/**
+ * Personalizzazione casse: controllo su Android 5 e 6, dove non si possono simulare i tocchi.
+ * Si chiede all'elemento che sta sotto il puntatore di eseguire l'azione (premi, pressione
+ * lunga, scorri). Non sono possibili trascinamenti liberi e gesti con due dita.
+ * Lo stato si usa solo dal thread di [coda].
+ */
+internal class TocchiAndroid5(private val servizio: AccessibilityService) {
+    private val logTag = "tocchi android5"
+    private val thread = android.os.HandlerThread("tocchi-android5").apply { start() }
+    private val coda = Handler(thread.looper)
+    private val densita = servizio.resources.displayMetrics.density
+    private val soglia = ViewConfiguration.get(servizio).scaledTouchSlop
+    private val durataLunga =
+        ViewConfiguration.getTapTimeout().toLong() + ViewConfiguration.getLongPressTimeout().toLong()
+
+    private var x = 0
+    private var y = 0
+    private var inizioX = 0
+    private var inizioY = 0
+    private var premuto = false
+    private var trascinato = false
+    private var consumato = false
+    private var ultimaRotella = 0L
+
+    private val pressioneLunga = Runnable {
+        if (premuto && !trascinato) consumato = premi(x, y, AccessibilityNodeInfo.ACTION_LONG_CLICK)
+    }
+
+    /** Restituisce false per i tasti Indietro/Home/Recenti, che funzionano già su ogni versione. */
+    fun mouse(mask: Int, nx: Int, ny: Int, scala: Int): Boolean {
+        when (mask) {
+            0, LEFT_MOVE -> esegui { sposta(max(0, nx) * scala, max(0, ny) * scala) }
+            LEFT_DOWN -> esegui { giu() }
+            LEFT_UP -> esegui { su() }
+            RIGHT_UP -> esegui { premi(x, y, AccessibilityNodeInfo.ACTION_LONG_CLICK) }
+            MOUSE_TYPE_WHEEL -> if (ny != 0) esegui { rotella(ny < 0) }
+            WHEEL_DOWN -> esegui { rotella(true) }
+            WHEEL_UP -> esegui { rotella(false) }
+            else -> return false
+        }
+        return true
+    }
+
+    /** Trascinamento con un dito da un telefono o tablet. */
+    fun tocco(mask: Int, nx: Int, ny: Int, scala: Int) {
+        when (mask) {
+            TOUCH_PAN_START -> esegui {
+                sposta(max(0, nx) * scala, max(0, ny) * scala)
+                giu()
+            }
+            TOUCH_PAN_UPDATE -> esegui { sposta(max(0, x - nx * scala), max(0, y - ny * scala)) }
+            TOUCH_PAN_END -> esegui { su() }
+        }
+    }
+
+    fun chiudi() {
+        thread.quit()
+    }
+
+    private fun esegui(azione: () -> Unit) {
+        coda.post {
+            try {
+                azione()
+            } catch (e: Exception) {
+                Log.e(logTag, "errore: $e")
+            }
+        }
+    }
+
+    private fun sposta(nx: Int, ny: Int) {
+        x = nx
+        y = ny
+        if (premuto && (abs(x - inizioX) > soglia || abs(y - inizioY) > soglia)) {
+            trascinato = true
+            coda.removeCallbacks(pressioneLunga)
+        }
+    }
+
+    private fun giu() {
+        coda.removeCallbacks(pressioneLunga)
+        inizioX = x
+        inizioY = y
+        premuto = true
+        trascinato = false
+        consumato = false
+        coda.postDelayed(pressioneLunga, durataLunga)
+    }
+
+    private fun su() {
+        if (!premuto) return
+        premuto = false
+        coda.removeCallbacks(pressioneLunga)
+        if (consumato) return
+        if (trascinato) trascina(x - inizioX, y - inizioY)
+        else premi(x, y, AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun trascina(dx: Int, dy: Int) {
+        val verticale = abs(dy) >= abs(dx)
+        if (verticale && dy > 0 && inizioY <= 24 * densita) {
+            servizio.performGlobalAction(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS)
+            return
+        }
+        val nodo = trova(inizioX, inizioY) { scorre(it, verticale, true) } ?: return
+        if (cursore(nodo)) {
+            // ogni azione sposta il cursore di circa un quinto
+            val r = Rect()
+            nodo.getBoundsInScreen(r)
+            val passi = Math.round(abs(dx) * 5f / max(1, r.width())).coerceIn(1, 5)
+            repeat(passi) { scorri(nodo, dx > 0) }
+        } else {
+            scorri(nodo, if (verticale) dy < 0 else dx < 0)
+        }
+    }
+
+    private fun rotella(avanti: Boolean) {
+        // ogni azione scorre quasi una schermata: uno scatto veloce non deve saltarne molte
+        val ora = android.os.SystemClock.uptimeMillis()
+        if (ora - ultimaRotella < 250) return
+        ultimaRotella = ora
+        trova(x, y) { scorre(it, true, false) }?.let { scorri(it, avanti) }
+    }
+
+    private fun scorri(nodo: AccessibilityNodeInfo, avanti: Boolean) {
+        val fatto = nodo.performAction(
+            if (avanti) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        )
+        Log.d(logTag, "scorri avanti:$avanti ${nodo.className} $fatto")
+    }
+
+    private fun premi(px: Int, py: Int, azione: Int): Boolean {
+        val nodo = trova(px, py) {
+            (it.actions and azione) != 0 || (if (azione == AccessibilityNodeInfo.ACTION_CLICK)
+                it.isClickable else it.isLongClickable)
+        }
+        // un pulsante disattivato assorbe il tocco: non si preme quello che ci sta dietro
+        if (nodo == null || !nodo.isEnabled) {
+            Log.d(logTag, "niente da premere in $px,$py")
+            return false
+        }
+        if (azione == AccessibilityNodeInfo.ACTION_CLICK && nodo.isEditable) {
+            nodo.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
+        val fatto = nodo.performAction(azione)
+        Log.d(logTag, "premi azione:$azione ${nodo.className} $fatto")
+        return fatto
+    }
+
+    private fun cursore(n: AccessibilityNodeInfo) = n.className?.contains("SeekBar") == true
+
+    private fun scorre(n: AccessibilityNodeInfo, verticale: Boolean, ancheCursori: Boolean): Boolean {
+        val azioni = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD or
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        if (!n.isEnabled || (n.actions and azioni) == 0) return false
+        if (cursore(n)) return ancheCursori && !verticale
+        val classe = n.className?.toString() ?: ""
+        val orizzontale = classe.contains("Horizontal") || classe.contains("Pager")
+        val soloVerticale = !orizzontale && (classe.contains("ScrollView") ||
+            classe.contains("ListView") || classe.contains("GridView"))
+        return if (verticale) !orizzontale else !soloVerticale
+    }
+
+    /** Elemento più interno che soddisfa [adatto], nella finestra più in alto in quel punto. */
+    private fun trova(px: Int, py: Int, adatto: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+        val r = Rect()
+        for (finestra in servizio.windows) {
+            finestra.getBoundsInScreen(r)
+            // solo la prima: non si deve premere qualcosa che sta dietro
+            if (r.contains(px, py)) return cerca(finestra.root, px, py, adatto)
+        }
+        return null
+    }
+
+    private fun cerca(
+        n: AccessibilityNodeInfo?, px: Int, py: Int, adatto: (AccessibilityNodeInfo) -> Boolean
+    ): AccessibilityNodeInfo? {
+        if (n == null || !n.isVisibleToUser) return null
+        val r = Rect()
+        n.getBoundsInScreen(r)
+        if (!r.contains(px, py)) return null
+        for (i in n.childCount - 1 downTo 0) {
+            cerca(n.getChild(i), px, py, adatto)?.let { return it }
+        }
+        return if (adatto(n)) n else null
+    }
+}
+"""
+
+DART_CONTROLLO_LIMITATO = """
+/// Personalizzazione casse: su Android 5 e 6 il controllo input è acceso ma limitato.
+class ControlloLimitatoCard extends StatelessWidget {
+  const ControlloLimitatoCard({Key? key}) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    if (androidVersion <= 0 || androidVersion >= 24) {
+      return const SizedBox.shrink();
+    }
+    return PaddingCard(
+      title: 'Controllo limitato',
+      titleIcon: const Icon(Icons.touch_app, color: Colors.orange),
+      child: const Text('Questa versione di Android non permette il controllo completo. '
+          'Da remoto si possono premere pulsanti, scorrere e scrivere, ma non trascinare '
+          'liberamente. In alcune app i tocchi possono non avere effetto.'),
+    );
+  }
+}
+"""
+
 def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
     cfg = carica_config(cartella)
     src = Sorgente(radice)
@@ -1096,6 +1309,28 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
                         "    if (androidVersion >= 29 &&\n"
                         "        !await AndroidPermissionManager.check(kSystemAlertWindow)) {\n",
                         descr="interruttore coerente con i permessi richiesti al boot")
+    # Android 5 e 6: azioni di accessibilità al posto dei tocchi simulati
+    inp = f"{kt}/InputService.kt"
+    src.sostituisci(inp, "    fun onMouseInput(mask: Int, _x: Int, _y: Int) {\n",
+                    "    fun onMouseInput(mask: Int, _x: Int, _y: Int) {\n"
+                    "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N &&\n"
+                    "            tocchiAndroid5.value.mouse(mask, _x, _y, SCREEN_INFO.scale)) return\n",
+                    descr="clic e rotella su Android 5 e 6")
+    src.sostituisci(inp, "    fun onTouchInput(mask: Int, _x: Int, _y: Int) {\n",
+                    "    fun onTouchInput(mask: Int, _x: Int, _y: Int) {\n"
+                    "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {\n"
+                    "            tocchiAndroid5.value.tocco(mask, _x, _y, SCREEN_INFO.scale)\n"
+                    "            return\n"
+                    "        }\n",
+                    descr="trascinamento da telefono su Android 5 e 6")
+    src.sostituisci(inp, "    private var leftIsDown = false\n",
+                    "    private val tocchiAndroid5 = lazy { TocchiAndroid5(this) }\n"
+                    "    private var leftIsDown = false\n", descr="gestore dei tocchi per Android 5 e 6")
+    src.sostituisci(inp, "    override fun onDestroy() {\n        ctx = null\n",
+                    "    override fun onDestroy() {\n        ctx = null\n"
+                    "        if (tocchiAndroid5.isInitialized()) tocchiAndroid5.value.chiudi()\n",
+                    descr="chiusura del gestore dei tocchi")
+    src.aggiungi_in_fondo(inp, KOTLIN_TOCCHI_ANDROID5, "classe TocchiAndroid5")
     src.sostituisci(f"{kt}/BootReceiver.kt", '"RustDesk is Open"', f'"{nome}"', descr="avviso al boot")
     src.sostituisci(f"{kt}/MainService.kt", 'const val DEFAULT_NOTIFY_TITLE = "RustDesk"',
                     f'const val DEFAULT_NOTIFY_TITLE = "{nome}"', descr="titolo della notifica")
@@ -1182,6 +1417,12 @@ def personalizza(radice: Path, cartella: Path, prova: bool) -> list[str]:
             "@@ATTIVAZIONE@@", "true" if cfg.get("attivazione") else "false").replace(
             "@@NOME@@", nome.replace("'", "\\'")), "widget AvvioCassaCard")
 
+    # 4d. Avviso su Android 5 e 6
+    src.sostituisci(sp, "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                    "                        const ControlloLimitatoCard(),\n"
+                    "                        if (!gFFI.serverModel.isStart) const IdCassaCard(),\n",
+                    descr="avviso controllo limitato")
+    src.aggiungi_in_fondo(sp, DART_CONTROLLO_LIMITATO, "widget ControlloLimitatoCard")
 
     # 5. icone e logo (già generate da prepara_fork.py)
     icone = cartella / "icone"
